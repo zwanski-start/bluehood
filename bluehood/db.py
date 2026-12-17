@@ -724,6 +724,18 @@ async def upsert_device(
     return device, is_new
 
 
+async def update_device_vendor(mac: str, vendor: str) -> None:
+    """Persist a vendor enrichment without recording a new device sighting."""
+    if not vendor:
+        return
+    async with _connect() as db:
+        await db.execute(
+            "UPDATE devices SET vendor = ? WHERE mac = ? AND (vendor IS NULL OR vendor = '')",
+            (vendor, mac),
+        )
+        await db.commit()
+
+
 async def set_friendly_name(mac: str, name: str) -> None:
     """Set a friendly name for a device."""
     async with _connect() as db:
