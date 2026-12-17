@@ -906,6 +906,7 @@ async def upsert_device(
     Returns tuple of (device, is_new) where is_new indicates first sighting.
     """
     now = utcnow()
+    writer_nonce = secrets.token_hex(16)
     uuids_json = json.dumps(service_uuids) if service_uuids else None
 
     async with _connect() as db:
@@ -918,8 +919,8 @@ async def upsert_device(
 
         if existing:
             # Build update based on what we have
-            updates = ["last_seen = ?", "total_sightings = total_sightings + 1"]
-            params = [now.isoformat()]
+            updates = ["last_seen = ?", "total_sightings = total_sightings + 1", "writer_nonce = ?"]
+            params = [now.isoformat(), writer_nonce]
 
             # Update friendly_name if we have one and device doesn't
             if friendly_name and not existing["friendly_name"]:
@@ -968,16 +969,16 @@ async def upsert_device(
             # Insert new device
             await db.execute(
                 """
-                INSERT INTO devices (mac, vendor, friendly_name, first_seen, last_seen, total_sightings, service_uuids, bt_type, device_class, new_device_notified)
-                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, 0)
+                INSERT INTO devices (mac, vendor, friendly_name, first_seen, last_seen, total_sightings, service_uuids, bt_type, device_class, new_device_notified, writer_nonce)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, 0, ?)
                 """,
-                (mac, vendor, friendly_name, now.isoformat(), now.isoformat(), uuids_json, bt_type, device_class)
+                (mac, vendor, friendly_name, now.isoformat(), now.isoformat(), uuids_json, bt_type, device_class, writer_nonce)
             )
 
         # Record sighting
         await db.execute(
-            "INSERT INTO sightings (mac, timestamp, rssi) VALUES (?, ?, ?)",
-            (mac, now.isoformat(), rssi)
+            "INSERT INTO sightings (mac, timestamp, rssi, writer_nonce) VALUES (?, ?, ?, ?)",
+            (mac, now.isoformat(), rssi, writer_nonce)
         )
 
         await db.commit()
