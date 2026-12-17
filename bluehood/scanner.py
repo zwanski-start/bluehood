@@ -248,6 +248,7 @@ class BluetoothScanner:
 
     def _unknown_oui_cached(self, oui: str) -> bool:
         """Return whether an OUI has a live, confirmed-not-found cache entry."""
+        oui = oui.upper()
         expires_at = self._vendor_not_found_cache.get(oui)
         if expires_at is None:
             return False
@@ -258,6 +259,7 @@ class BluetoothScanner:
 
     def _cache_unknown_oui(self, oui: str) -> None:
         """Cache a confirmed API 404 with a bounded TTL (never transient errors)."""
+        oui = oui.upper()
         now = time.monotonic()
         expired = [
             key for key, expires_at in self._vendor_not_found_cache.items()
@@ -323,7 +325,7 @@ class BluetoothScanner:
         Only sends the OUI (first 3 bytes) to protect privacy.
         """
         # Extract OUI (first 3 bytes / 6 hex chars) for privacy
-        oui = mac[:8]  # e.g., "AA:BB:CC"
+        oui = mac[:8].upper()  # e.g., "AA:BB:CC"
 
         # Rate limit: 1 request per second
         if hasattr(self, '_last_api_call'):
