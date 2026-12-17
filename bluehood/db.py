@@ -988,7 +988,7 @@ async def get_daily_sightings(mac: str, days: int = 30) -> list[dict]:
             SELECT date(timestamp, 'localtime') as date, COUNT(*) as count, AVG(rssi) as avg_rssi
             FROM sightings
             WHERE mac = ? AND timestamp > datetime('now', ?)
-            GROUP BY date(timestamp)
+            GROUP BY date(timestamp, 'localtime')
             ORDER BY date ASC
             """,
             (mac, f"-{days} days")
