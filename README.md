@@ -162,6 +162,7 @@ The web dashboard will be available at **http://localhost:8080**
 | `BLUEHOOD_ESPHOME_NOISE_PSK` | none | API encryption key used for proxies that don't specify their own |
 | `BLUEHOOD_ESPHOME_PASSWORD` | none | Legacy API password for proxies (only if your devices use `api: password:`) |
 | `BLUEHOOD_LOCAL_SCAN` | `1` | Set to `0` to skip the local Bluetooth adapter and rely only on ESPHome proxies |
+| `BLUEHOOD_PROXY_SILENCE_TIMEOUT` | `120` | Seconds without advertisements before a connected ESPHome proxy is reported as degraded (minimum `30`) |
 | `BLUEHOOD_DATA_DIR` | `/data` | Database storage directory |
 | `BLUEHOOD_PORT` | `8080` | Web dashboard port. The container uses host networking, so change this (rather than a port mapping) if 8080 is taken |
 | `BLUEHOOD_NTFY_SERVER` | `https://ntfy.sh` | Base URL of the ntfy server for push notifications; point it at a self-hosted instance. The value saved in the Settings page takes precedence |
@@ -299,6 +300,8 @@ Any ESP32 running [ESPHome](https://esphome.io/) with the [`bluetooth_proxy`](ht
 Advertisements from every proxy and the local adapter are merged into one sighting per device per scan cycle, using the strongest RSSI heard. Bluehood reconnects automatically if a proxy goes offline.
 
 > **Note**: An ESPHome Bluetooth proxy streams advertisements to **one API client at a time**. A proxy that Home Assistant (and integrations like [Bermuda](https://github.com/agittins/bermuda)) is already subscribed to won't send anything to Bluehood — give Bluehood its own proxies. Bluehood logs a warning when a connected proxy sends no advertisements.
+
+**Health probes:** `GET /api/health` reports process liveness separately from scan coverage. In proxy-only mode, `GET /api/health/coverage` returns HTTP 200 only when every configured proxy is connected and has delivered recent advertisements; it returns HTTP 503 while coverage is pending, unavailable, or degraded. The Compose healthcheck uses this coverage endpoint when `BLUEHOOD_LOCAL_SCAN=0`. A quiet radio environment can therefore be reported as degraded after `BLUEHOOD_PROXY_SILENCE_TIMEOUT` seconds even if the TCP connection remains up.
 
 > **Note**: Proxies only forward BLE advertisements, so classic Bluetooth devices are still found only by a local adapter.
 
