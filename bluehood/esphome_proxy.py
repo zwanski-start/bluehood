@@ -278,6 +278,8 @@ class ESPHomeProxyManager:
             return False
 
         self._running = True
+        self._last_advertisement_at.clear()
+        self._connected_since.clear()
         for proxy in self.proxies:
             self._tasks.append(asyncio.create_task(self._run_proxy(proxy)))
         logger.info(
@@ -293,6 +295,7 @@ class ESPHomeProxyManager:
         self._tasks.clear()
         self._connected.clear()
         self._connected_since.clear()
+        self._last_advertisement_at.clear()
 
     def drain(self) -> list[ProxyAdvertisement]:
         """Return devices heard since the last drain and reset the buffer."""
@@ -357,6 +360,7 @@ class ESPHomeProxyManager:
                 client.subscribe_bluetooth_le_raw_advertisements(on_advertisements)
                 self._connected.add(label)
                 self._connected_since[label] = time.monotonic()
+                self._last_advertisement_at.pop(label, None)
                 backoff = _RECONNECT_MIN
                 logger.info(f"Connected to ESPHome Bluetooth proxy {info.name or label} ({label})")
 
