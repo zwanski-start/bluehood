@@ -42,6 +42,24 @@ def to_utc_naive(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc).replace(tzinfo=None)
 
 
+def parse_utc_bound(value: str) -> datetime:
+    """Parse an API/socket datetime bound, requiring an explicit UTC offset."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Datetime bounds must be timezone-aware ISO 8601 values.")
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError("Invalid ISO 8601 datetime bound.") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(
+            "Datetime bounds must include Z or an explicit UTC offset; naive timestamps are not accepted."
+        )
+    return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+
+
 @dataclass
 class Device:
     """Represents a Bluetooth device."""
