@@ -178,9 +178,36 @@ class BluetoothScanner:
         self._vendor_cache: dict[str, Optional[str]] = {}
         # Confirmed unknown OUIs are cached briefly to avoid repeated API 404s.
         self._vendor_not_found_cache: dict[str, float] = {}
+        self._vendor_oui_cache: dict[str, str] = {}
+        self._vendor_lookup_tasks: dict[str, asyncio.Task] = {}
+        self._vendor_lookup_semaphore = asyncio.Semaphore(8)
+        self._vendor_api_lock = asyncio.Lock()
+        self._last_api_call = 0.0
         self._vendors_updated = False
         self._vendor_update_task: Optional[asyncio.Task] = None
         self._ble_stuck = False
+
+    async def close(self) -> None:
+        """Cancel background vendor lookups during daemon shutdown."""
+        tasks = list(self._vendor_lookup_tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._vendor_lookup_tasks.clear()
+
+    def scan_health(self) -> dict:
+        """Expose process-independent scan-source coverage for health probes."""
+        proxy = self.proxies.coverage_status()
+        if self.local_scan:
+            status = "available"
+        else:
+            status = proxy["status"]
+        return {
+            "status": status,
+            "local_scan_enabled": self.local_scan,
+            "proxy": proxy,
+        }
 
     def _is_vendor_db_fresh(self) -> bool:
         """Check if the cached vendor DB exists and is less than 7 days old."""
@@ -278,6 +305,43 @@ class BluetoothScanner:
 
         self._vendor_not_found_cache[oui] = now + VENDOR_NOT_FOUND_TTL_SECONDS
 
+    def _schedule_vendor_lookup(self, mac: str) -> None:
+        """Enrich vendor metadata asynchronously so scans never wait on the API."""
+        if is_macos_uuid(mac) or self._is_randomized_mac(mac):
+            return
+        oui = mac[:8].upper()
+        if self._vendor_cache.get(mac) or self._vendor_oui_cache.get(oui):
+            return
+        if self._unknown_oui_cached(oui):
+            return
+        current = self._vendor_lookup_tasks.get(mac)
+        if current and not current.done():
+            return
+        if len(self._vendor_lookup_tasks) >= 256:
+            return
+
+        async def enrich() -> None:
+            async with self._vendor_lookup_semaphore:
+                vendor = await self._get_vendor(mac)
+                if vendor:
+                    self._vendor_cache[mac] = vendor
+                    self._vendor_oui_cache[oui] = vendor
+
+        task = asyncio.create_task(enrich())
+        self._vendor_lookup_tasks[mac] = task
+
+        def finished(done: asyncio.Task, key: str = mac) -> None:
+            if self._vendor_lookup_tasks.get(key) is done:
+                self._vendor_lookup_tasks.pop(key, None)
+            try:
+                done.result()
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.debug("Background vendor lookup failed for %s: %s", key, exc)
+
+        task.add_done_callback(finished)
+
     async def _get_vendor(self, mac: str) -> Optional[str]:
         """Look up vendor from MAC address OUI."""
         # macOS UUIDs have no OUI - skip vendor lookup
@@ -293,6 +357,10 @@ class BluetoothScanner:
             return self._vendor_cache[mac]
 
         oui = mac[:8].upper()
+        cached_oui_vendor = self._vendor_oui_cache.get(oui)
+        if cached_oui_vendor:
+            self._vendor_cache[mac] = cached_oui_vendor
+            return cached_oui_vendor
         vendor = None
 
         # Try local database first
@@ -315,6 +383,7 @@ class BluetoothScanner:
 
         if vendor:
             self._vendor_cache[mac] = vendor
+            self._vendor_oui_cache[oui] = vendor
             self._vendor_not_found_cache.pop(oui, None)
 
         return vendor
@@ -327,36 +396,44 @@ class BluetoothScanner:
         # Extract OUI (first 3 bytes / 6 hex chars) for privacy
         oui = mac[:8].upper()  # e.g., "AA:BB:CC"
 
-        # Rate limit: 1 request per second
-        if hasattr(self, '_last_api_call'):
-            elapsed = asyncio.get_event_loop().time() - self._last_api_call
-            if elapsed < 1.0:
+        # Serialize vendor API requests: the rate limit is global to this scanner.
+        async with self._vendor_api_lock:
+            cached = self._vendor_oui_cache.get(oui)
+            if cached:
+                return cached
+            if self._unknown_oui_cached(oui):
+                return None
+            loop = asyncio.get_running_loop()
+            elapsed = loop.time() - self._last_api_call
+            if self._last_api_call and elapsed < 1.0:
                 await asyncio.sleep(1.0 - elapsed)
+            self._last_api_call = loop.time()
 
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(
-                    f"{MACVENDORS_API_URL}{oui}",
-                    timeout=aiohttp.ClientTimeout(total=5)
-                ) as response:
-                    self._last_api_call = asyncio.get_event_loop().time()
-                    if response.status == 200:
-                        vendor = await response.text()
-                        return vendor.strip() if vendor else None
-                    elif response.status == 404:
-                        self._cache_unknown_oui(oui)
-                        return None  # Confirmed unknown OUI; transient failures are not cached.
-                    elif response.status == 429:
-                        logger.debug("Vendor API rate limited")
-                        return None
-                    else:
-                        return None
-        except asyncio.TimeoutError:
-            logger.debug(f"Vendor API timeout for {oui}")
-            return None
-        except Exception as e:
-            logger.debug(f"Vendor API error for {oui}: {e}")
-            return None
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(
+                        f"{MACVENDORS_API_URL}{oui}",
+                        timeout=aiohttp.ClientTimeout(total=5)
+                    ) as response:
+                        if response.status == 200:
+                            vendor = (await response.text()).strip()
+                            if vendor:
+                                self._vendor_oui_cache[oui] = vendor
+                            return vendor or None
+                        elif response.status == 404:
+                            self._cache_unknown_oui(oui)
+                            return None  # Confirmed unknown OUI; transient failures are not cached.
+                        elif response.status == 429:
+                            logger.debug("Vendor API rate limited")
+                            return None
+                        else:
+                            return None
+            except asyncio.TimeoutError:
+                logger.debug(f"Vendor API timeout for {oui}")
+                return None
+            except Exception as e:
+                logger.debug(f"Vendor API error for {oui}: {e}")
+                return None
 
     def _rfkill_toggle(self) -> bool:
         """Toggle Bluetooth via sysfs rfkill (no binary/fork needed).
@@ -430,7 +507,8 @@ class BluetoothScanner:
 
             for device, adv_data in discovered.values():
                 mac = device.address
-                vendor = await self._get_vendor(mac)
+                vendor = self._vendor_cache.get(mac)
+                self._schedule_vendor_lookup(mac)
 
                 service_uuids = list(adv_data.service_uuids) if adv_data.service_uuids else []
 
@@ -501,7 +579,8 @@ class BluetoothScanner:
 
                     # Try to get device name (separate call)
                     name = await self._get_classic_device_name(mac, adapter_arg)
-                    vendor = await self._get_vendor(mac)
+                    vendor = self._vendor_cache.get(mac)
+                    self._schedule_vendor_lookup(mac)
 
                     devices.append(ScannedDevice(
                         mac=mac,
@@ -608,8 +687,14 @@ class BluetoothScanner:
                     existing.service_uuids.append(uuid)
 
         for device in classic_devices:
-            if device.mac.upper() not in by_mac:
+            existing = by_mac.get(device.mac.upper())
+            if existing is None:
                 by_mac[device.mac.upper()] = device
+                continue
+            # Keep BLE/proxy signal data, but do not discard classic-only metadata.
+            existing.name = existing.name or device.name
+            existing.vendor = existing.vendor or device.vendor
+            existing.device_class = existing.device_class or device.device_class
 
         devices = list(by_mac.values())
 
@@ -631,10 +716,12 @@ class BluetoothScanner:
                 mac=adv.mac,
                 name=adv.name,
                 rssi=adv.rssi,
-                vendor=await self._get_vendor(adv.mac),
+                vendor=self._vendor_cache.get(adv.mac),
                 service_uuids=adv.service_uuids,
                 bt_type="ble",
             ))
+        for adv in self.proxies.drain():
+            self._schedule_vendor_lookup(adv.mac)
         return devices
 
     async def scan_continuous(
