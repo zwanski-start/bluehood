@@ -87,6 +87,7 @@ class ScannerMergeAndEnrichmentTests(unittest.IsolatedAsyncioTestCase):
         scanner = BluetoothScanner(local_scan=False)
         scanner.proxies = FakeProxySource()
         scanner._get_vendor = AsyncMock(return_value="Example Vendor")
+        scanner.vendor_update_callback = AsyncMock()
 
         first = await scanner._drain_proxies()
         self.assertIsNone(first[0].vendor)
@@ -95,6 +96,7 @@ class ScannerMergeAndEnrichmentTests(unittest.IsolatedAsyncioTestCase):
         scanner.proxies = FakeProxySource()
         second = await scanner._drain_proxies()
         self.assertEqual(second[0].vendor, "Example Vendor")
+        scanner.vendor_update_callback.assert_awaited_once_with(mac, "Example Vendor")
         await scanner.close()
 
     async def test_classic_metadata_is_merged_into_proxy_ble_record(self):
