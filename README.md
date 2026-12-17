@@ -155,6 +155,7 @@ The web dashboard will be available at **http://localhost:8080**
 | `PUID` | `1000` | UID for the container user — set to match your host user (`id -u`) when using bind mounts |
 | `PGID` | `1000` | GID for the container user — set to match your host group (`id -g`) when using bind mounts |
 | `TZ` | UTC | Container timezone (e.g., `Europe/London`) |
+| `BLUEHOOD_LEGACY_TIMEZONE` | unset | One-time upgrade setting: timezone used by the pre-UTC release when it wrote existing timestamps. Required only when upgrading a database that already contains legacy timestamps; use an IANA name (e.g. `Europe/London`) or `UTC` if values were already UTC. Remove after the migration completes. |
 | `BLUEHOOD_ADAPTER` | auto | Bluetooth adapter for BLE scanning (e.g., `hci0`) |
 | `BLUEHOOD_CLASSIC_ADAPTER` | same as `BLUEHOOD_ADAPTER` | Separate adapter for classic Bluetooth scanning (e.g., `hci1`). When set to a different adapter, BLE and classic scans run concurrently. |
 | `BLUEHOOD_DATA_DIR` | `/data` | Database storage directory |
@@ -165,6 +166,17 @@ The web dashboard will be available at **http://localhost:8080**
 | `BLUEHOOD_HEARTBEAT_INTERVAL` | `300` | Seconds between heartbeat check-ins |
 | `BLUEHOOD_PRUNE_DAYS` | `0` (disabled) | Auto-delete sightings older than N days to free storage |
 | `BLUEHOOD_PRUNE_MIN_SIGHTINGS` | `0` (disabled) | When >0, prune whole stale devices (older than `BLUEHOOD_PRUNE_DAYS` and with fewer than N total sightings) instead of only trimming old sighting rows; watched devices are never pruned |
+
+### Upgrading databases with legacy timestamps
+
+The release that switched timestamp storage to UTC cannot safely infer which timezone an older release used from the current container `TZ`. Before the first start with an existing database from a pre-UTC release:
+
+1. Back up the database.
+2. Set `BLUEHOOD_LEGACY_TIMEZONE` to the timezone that was configured when the old release wrote the timestamps (for example `Europe/London`). Set it to `UTC` if the stored values were already UTC.
+3. Start Bluehood once and confirm the log reports that the legacy timestamps were converted.
+4. Remove `BLUEHOOD_LEGACY_TIMEZONE` after the `timestamps_utc` migration marker has been written.
+
+If the old deployment changed timezones while writing to the same database, the stored naive timestamps may contain mixed zones and cannot be converted reliably from one setting. Keep the backup and resolve that history before allowing the migration to run. Bluehood deliberately stops rather than silently shifting those records.
 
 ### Bluetooth Adapter Requirements
 
