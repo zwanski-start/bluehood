@@ -60,17 +60,17 @@ class VendorLookupCacheTests(unittest.IsolatedAsyncioTestCase):
             scanner_module.aiohttp, "ClientSession", return_value=FakeSession(404)
         ):
             self.assertIsNone(
-                await self.scanner._get_vendor_online("00:11:22:33:44:55")
+                await self.scanner._get_vendor_online("00:bb:cc:33:44:55")
             )
 
-        self.assertTrue(self.scanner._unknown_oui_cached("00:11:22"))
+        self.assertTrue(self.scanner._unknown_oui_cached("00:BB:CC"))
 
         with patch.object(scanner_module, "HAS_MAC_LOOKUP", False):
             with patch.object(
                 self.scanner, "_get_vendor_online", new_callable=AsyncMock
             ) as lookup:
                 self.assertIsNone(
-                    await self.scanner._get_vendor("00:11:22:AA:BB:CC")
+                    await self.scanner._get_vendor("00:bb:cc:AA:BB:CC")
                 )
                 lookup.assert_not_awaited()
 
