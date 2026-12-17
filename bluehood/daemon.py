@@ -277,10 +277,13 @@ class BluehoodDaemon:
             start_time = request.get("start_time")
             end_time = request.get("end_time")
 
-            # Parse datetime strings if provided
-            from datetime import datetime
-            start_dt = datetime.fromisoformat(start_time) if start_time else None
-            end_dt = datetime.fromisoformat(end_time) if end_time else None
+            # Search bounds must include Z or an explicit UTC offset. Older
+            # clients sending naive local times receive a clear error.
+            try:
+                start_dt = db.parse_utc_bound(start_time) if start_time else None
+                end_dt = db.parse_utc_bound(end_time) if end_time else None
+            except ValueError as exc:
+                return {"status": "error", "message": str(exc)}
 
             results = await db.search_devices(mac_filter, start_dt, end_dt)
             return {
