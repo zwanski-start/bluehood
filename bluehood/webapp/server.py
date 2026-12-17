@@ -28,6 +28,8 @@ PUBLIC_PATHS = frozenset({
     "/api/auth/logout",
     "/api/auth/status",
     "/api/auth/setup",
+    "/api/health",
+    "/api/health/coverage",
 })
 
 # Import for type hints (will be None at runtime if not used)
@@ -55,11 +57,18 @@ def verify_password(password: str, stored_hash: str) -> bool:
 class WebServer:
     """Web server for Bluehood dashboard."""
 
-    def __init__(self, host: str = "0.0.0.0", port: int = 8080, notifications=None):
+    def __init__(
+        self,
+        host: str = "0.0.0.0",
+        port: int = 8080,
+        notifications=None,
+        scan_health_provider=None,
+    ):
         self.host = host
         self.port = port
         self.app = web.Application(middlewares=[self._auth_middleware])
         self._notifications = notifications
+        self._scan_health_provider = scan_health_provider
         self._sessions: dict[str, datetime] = {}  # session_token -> expiry
         self._session_duration = timedelta(hours=24)
         self._setup_routes()
@@ -69,6 +78,8 @@ class WebServer:
         self.app.router.add_get("/login", self.login_page)
         self.app.router.add_get("/settings", self.settings_page)
         self.app.router.add_get("/about", self.about_page)
+        self.app.router.add_get("/api/health", self.api_health)
+        self.app.router.add_get("/api/health/coverage", self.api_health_coverage)
         self.app.router.add_get("/api/devices", self.api_devices)
         self.app.router.add_get("/api/devices/export", self.api_export_devices)
         self.app.router.add_post("/api/devices/export", self.api_export_devices)
@@ -795,6 +806,29 @@ class WebServer:
                 "end": end_str,
             }
         })
+
+    def _get_scan_health(self) -> dict:
+        if self._scan_health_provider is None:
+            return {"status": "unknown"}
+        try:
+            health = self._scan_health_provider()
+            return health if isinstance(health, dict) else {"status": "unknown"}
+        except Exception:
+            logger.exception("Could not read scan coverage status")
+            return {"status": "unknown"}
+
+    async def api_health(self, request: web.Request) -> web.Response:
+        """Return process liveness and scan coverage as separate signals."""
+        return web.json_response({
+            "status": "ok",
+            "scan_coverage": self._get_scan_health(),
+        })
+
+    async def api_health_coverage(self, request: web.Request) -> web.Response:
+        """Deployment probe: 200 only when a configured scan source is delivering."""
+        health = self._get_scan_health()
+        status = 200 if health.get("status") == "available" else 503
+        return web.json_response(health, status=status)
 
     async def api_stats(self, request: web.Request) -> web.Response:
         """Get overall stats."""
