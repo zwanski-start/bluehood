@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import statistics
 import time
 import aiosqlite
@@ -123,7 +124,8 @@ CREATE TABLE IF NOT EXISTS devices (
     ignored INTEGER DEFAULT 0,
     first_seen TIMESTAMP,
     last_seen TIMESTAMP,
-    total_sightings INTEGER DEFAULT 0
+    total_sightings INTEGER DEFAULT 0,
+    writer_nonce TEXT
 );
 
 CREATE TABLE IF NOT EXISTS sightings (
@@ -131,6 +133,7 @@ CREATE TABLE IF NOT EXISTS sightings (
     mac TEXT NOT NULL,
     timestamp TIMESTAMP NOT NULL,
     rssi INTEGER,
+    writer_nonce TEXT,
     FOREIGN KEY (mac) REFERENCES devices(mac)
 );
 
@@ -312,6 +315,7 @@ async def init_db() -> None:
             ("notes", "TEXT"),
             ("new_device_notified", "INTEGER DEFAULT 1"),
             ("custom_name", "TEXT"),
+            ("writer_nonce", "TEXT"),
         ]
 
         for column, column_type in migrations:
@@ -321,6 +325,12 @@ async def init_db() -> None:
             except Exception:
                 pass  # Column already exists
 
+        try:
+            await db.execute("ALTER TABLE sightings ADD COLUMN writer_nonce TEXT")
+            await db.commit()
+        except Exception:
+            pass  # Column already exists
+
         await _migrate_timestamps_to_utc(db)
 
         await db.commit()
@@ -329,95 +339,225 @@ async def init_db() -> None:
 _UTC_MIGRATION_KEY = "timestamps_utc"
 
 
+def _timestamp_is_explicitly_aware(value: str) -> bool:
+    """Return whether an ISO timestamp carries Z or a numeric UTC offset."""
+    text = str(value)
+    return (
+        text.endswith(("Z", "z"))
+        or (
+            len(text) >= 6
+            and text[-6] in ("+", "-")
+            and text[-3] == ":"
+            and text[-5:-3].isdigit()
+            and text[-2:].isdigit()
+        )
+    )
+
+
+async def _validate_legacy_timestamps(
+    db: aiosqlite.Connection, legacy_zone: ZoneInfo
+) -> None:
+    """Fail closed on nonexistent or DST-ambiguous naive local timestamps."""
+    for table, column in (
+        ("devices", "first_seen"),
+        ("devices", "last_seen"),
+        ("sightings", "timestamp"),
+    ):
+        query = f"SELECT rowid, {column} FROM {table} WHERE {column} IS NOT NULL"
+        async with db.execute(query) as cursor:
+            while rows := await cursor.fetchmany(500):
+                for row in rows:
+                    raw = str(row[1])
+                    if _timestamp_is_explicitly_aware(raw):
+                        continue
+                    try:
+                        local_dt = datetime.fromisoformat(raw)
+                    except ValueError as exc:
+                        raise RuntimeError(
+                            f"Invalid legacy timestamp in {table}.{column} row {row[0]}: {raw!r}"
+                        ) from exc
+                    if local_dt.tzinfo is not None:
+                        continue
+
+                    valid_candidates = []
+                    for fold in (0, 1):
+                        candidate = local_dt.replace(tzinfo=legacy_zone, fold=fold)
+                        round_trip = (
+                            candidate.astimezone(timezone.utc)
+                            .astimezone(legacy_zone)
+                            .replace(tzinfo=None)
+                        )
+                        if round_trip == local_dt:
+                            valid_candidates.append(candidate)
+
+                    if not valid_candidates:
+                        raise RuntimeError(
+                            f"Nonexistent local timestamp {raw!r} in {table}.{column} "
+                            f"row {row[0]} for {legacy_zone.key}; migration aborted."
+                        )
+                    if (
+                        len(valid_candidates) == 2
+                        and valid_candidates[0].utcoffset() != valid_candidates[1].utcoffset()
+                    ):
+                        raise RuntimeError(
+                            f"Ambiguous DST-fold timestamp {raw!r} in {table}.{column} "
+                            f"row {row[0]} for {legacy_zone.key}; migration aborted. "
+                            "Resolve this record manually before retrying."
+                        )
+
+
+async def _install_utc_write_guard(db: aiosqlite.Connection) -> None:
+    """Prevent pre-migration daemons from writing timestamps to this volume."""
+    statements = (
+        """
+        CREATE TRIGGER IF NOT EXISTS bluehood_utc_guard_devices_insert
+        BEFORE INSERT ON devices
+        WHEN NEW.writer_nonce IS NULL OR NEW.writer_nonce = ''
+        BEGIN
+            SELECT RAISE(ABORT, 'Bluehood UTC migration guard: use a compatible daemon or restore a pre-migration backup');
+        END
+        """,
+        """
+        CREATE TRIGGER IF NOT EXISTS bluehood_utc_guard_devices_update
+        BEFORE UPDATE OF first_seen, last_seen ON devices
+        WHEN
+            (NEW.first_seen IS NOT OLD.first_seen OR NEW.last_seen IS NOT OLD.last_seen)
+            AND (NEW.writer_nonce IS NULL OR NEW.writer_nonce = OLD.writer_nonce)
+        BEGIN
+            SELECT RAISE(ABORT, 'Bluehood UTC migration guard: older writers cannot update timestamps on this volume');
+        END
+        """,
+        """
+        CREATE TRIGGER IF NOT EXISTS bluehood_utc_guard_sightings_insert
+        BEFORE INSERT ON sightings
+        WHEN NEW.writer_nonce IS NULL OR NEW.writer_nonce = ''
+        BEGIN
+            SELECT RAISE(ABORT, 'Bluehood UTC migration guard: older writers cannot add sightings to this volume');
+        END
+        """,
+        """
+        CREATE TRIGGER IF NOT EXISTS bluehood_utc_guard_sightings_update
+        BEFORE UPDATE OF timestamp ON sightings
+        WHEN NEW.timestamp IS NOT OLD.timestamp
+            AND (NEW.writer_nonce IS NULL OR NEW.writer_nonce = OLD.writer_nonce)
+        BEGIN
+            SELECT RAISE(ABORT, 'Bluehood UTC migration guard: older writers cannot update sightings on this volume');
+        END
+        """,
+    )
+    for statement in statements:
+        await db.execute(statement)
+
+
 async def _migrate_timestamps_to_utc(db: aiosqlite.Connection) -> None:
-    """Convert legacy host-local timestamps to UTC exactly once.
+    """Convert legacy host-local timestamps exactly once, under a write lock.
 
-    The previous release stored naive local timestamps. The current host TZ is
-    not reliable evidence of the timezone used when those values were written,
-    so existing data requires an explicit BLUEHOOD_LEGACY_TIMEZONE choice.
-    Set it to the old IANA timezone (or UTC if the old values were already UTC).
-    The setting can be removed after the migration marker is written.
+    The old release stored naive local timestamps. The current host TZ is not
+    evidence of the timezone used when those values were written, so migration
+    requires BLUEHOOD_LEGACY_TIMEZONE. Mixed-zone history cannot be detected:
+    every naive value is assumed to use this one operator-confirmed zone.
     """
-    async with db.execute(
-        "SELECT value FROM settings WHERE key = ?", (_UTC_MIGRATION_KEY,)
-    ) as cursor:
-        if await cursor.fetchone():
-            return
+    await db.execute("BEGIN IMMEDIATE")
+    previous_timezone = os.environ.get("TZ")
+    timezone_changed = False
+    try:
+        # Recheck the marker only after acquiring SQLite's write lock. A second
+        # daemon waiting here will see the marker committed by the first one.
+        async with db.execute(
+            "SELECT value FROM settings WHERE key = ?", (_UTC_MIGRATION_KEY,)
+        ) as cursor:
+            if await cursor.fetchone():
+                await _install_utc_write_guard(db)
+                await db.commit()
+                return
 
-    async with db.execute(
-        """
-        SELECT
-            (SELECT COUNT(*) FROM devices
-             WHERE first_seen IS NOT NULL OR last_seen IS NOT NULL)
-            + (SELECT COUNT(*) FROM sightings WHERE timestamp IS NOT NULL)
-        """
-    ) as cursor:
-        row = await cursor.fetchone()
-        timestamp_count = int(row[0] or 0)
+        naive_condition = (
+            "({column} IS NOT NULL AND NOT "
+            "(substr({column}, -1) IN ('Z', 'z') OR "
+            "(substr({column}, -6, 1) IN ('+', '-') "
+            "AND substr({column}, -3, 1) = ':' "
+            "AND substr({column}, -5, 2) GLOB '[0-9][0-9]' "
+            "AND substr({column}, -2, 2) GLOB '[0-9][0-9]')))"
+        )
+        count_sql = (
+            f"SELECT (SELECT COUNT(*) FROM devices WHERE "
+            f"{naive_condition.format(column='first_seen')} OR "
+            f"{naive_condition.format(column='last_seen')}) "
+            f"+ (SELECT COUNT(*) FROM sightings WHERE "
+            f"{naive_condition.format(column='timestamp')})"
+        )
+        async with db.execute(count_sql) as cursor:
+            row = await cursor.fetchone()
+            timestamp_count = int(row[0] or 0)
 
-    if timestamp_count:
-        legacy_timezone = os.environ.get("BLUEHOOD_LEGACY_TIMEZONE", "").strip()
-        if not legacy_timezone:
-            raise RuntimeError(
-                "Bluehood found legacy timestamps but cannot infer the timezone "
-                "that was used to write them. Set BLUEHOOD_LEGACY_TIMEZONE to the "
-                "previous IANA timezone (for example Europe/London), or UTC if the "
-                "stored values were already UTC. No timestamps were changed."
-            )
+        if timestamp_count:
+            legacy_timezone = os.environ.get("BLUEHOOD_LEGACY_TIMEZONE", "").strip()
+            if not legacy_timezone:
+                raise RuntimeError(
+                    "Bluehood found naive legacy timestamps but cannot infer the timezone "
+                    "used to write them. Set BLUEHOOD_LEGACY_TIMEZONE to the previous "
+                    "IANA timezone (for example Europe/London), or UTC if the stored "
+                    "values were already UTC. No timestamps were changed."
+                )
 
-        try:
-            ZoneInfo(legacy_timezone)
-        except ZoneInfoNotFoundError as exc:
-            raise RuntimeError(
-                f"Invalid BLUEHOOD_LEGACY_TIMEZONE {legacy_timezone!r}; "
-                "use an IANA timezone such as Europe/London or UTC."
-            ) from exc
+            try:
+                legacy_zone = ZoneInfo(legacy_timezone)
+            except ZoneInfoNotFoundError as exc:
+                raise RuntimeError(
+                    f"Invalid BLUEHOOD_LEGACY_TIMEZONE {legacy_timezone!r}; "
+                    "use an IANA timezone such as Europe/London or UTC."
+                ) from exc
 
-        if not hasattr(time, "tzset"):
-            raise RuntimeError(
-                "This platform cannot safely apply BLUEHOOD_LEGACY_TIMEZONE "
-                "during migration. Run the migration on a POSIX host."
-            )
+            if not hasattr(time, "tzset"):
+                raise RuntimeError(
+                    "This platform cannot safely apply BLUEHOOD_LEGACY_TIMEZONE "
+                    "during migration. Run the migration on a POSIX host."
+                )
 
-        previous_timezone = os.environ.get("TZ")
-        try:
-            # SQLite's 'utc' modifier uses the process-local timezone. Override
-            # it temporarily with the explicitly confirmed legacy timezone.
+            # DST folds and gaps cannot be reconstructed from a naive wall time.
+            # Stop before any UPDATE rather than silently choosing the wrong instant.
+            await _validate_legacy_timestamps(db, legacy_zone)
             os.environ["TZ"] = legacy_timezone
             time.tzset()
+            timezone_changed = True
 
-            to_utc = "strftime('%Y-%m-%dT%H:%M:%f', {col}, 'utc')"
             logger.info(
-                "Converting %d legacy timestamps from %s to UTC",
+                "Converting %d naive legacy timestamps from %s to UTC. "
+                "Mixed-zone history cannot be detected and is assumed to use this zone.",
                 timestamp_count,
                 legacy_timezone,
             )
             await db.execute(
-                f"UPDATE devices SET first_seen = "
-                f"{to_utc.format(col='first_seen')} WHERE first_seen IS NOT NULL"
+                f"UPDATE devices SET first_seen = strftime('%Y-%m-%dT%H:%M:%f', first_seen, 'utc') "
+                f"WHERE {naive_condition.format(column='first_seen')}"
             )
             await db.execute(
-                f"UPDATE devices SET last_seen = "
-                f"{to_utc.format(col='last_seen')} WHERE last_seen IS NOT NULL"
+                f"UPDATE devices SET last_seen = strftime('%Y-%m-%dT%H:%M:%f', last_seen, 'utc') "
+                f"WHERE {naive_condition.format(column='last_seen')}"
             )
             await db.execute(
-                f"UPDATE sightings SET timestamp = "
-                f"{to_utc.format(col='timestamp')}"
+                f"UPDATE sightings SET timestamp = strftime('%Y-%m-%dT%H:%M:%f', timestamp, 'utc') "
+                f"WHERE {naive_condition.format(column='timestamp')}"
             )
-        finally:
+        else:
+            logger.info("No naive legacy timestamps found; marking UTC migration complete")
+
+        await db.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')",
+            (_UTC_MIGRATION_KEY,),
+        )
+        await _install_utc_write_guard(db)
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
+    finally:
+        if timezone_changed:
             if previous_timezone is None:
                 os.environ.pop("TZ", None)
             else:
                 os.environ["TZ"] = previous_timezone
             time.tzset()
-    else:
-        logger.info("No legacy timestamps found; marking UTC migration complete")
-
-    await db.execute(
-        "INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')",
-        (_UTC_MIGRATION_KEY,),
-    )
-    await db.commit()
 
 
 def _parse_device_row(row) -> Device:
