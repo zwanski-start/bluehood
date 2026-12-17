@@ -55,7 +55,8 @@ def parse_utc_bound(value: str) -> datetime:
         raise ValueError("Invalid ISO 8601 datetime bound.") from exc
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError(
-            "Datetime bounds must include Z or an explicit UTC offset; naive timestamps are not accepted."
+            "Datetime bounds must include Z or an explicit UTC offset; "
+            "naive timestamps are not accepted."
         )
     return parsed.astimezone(timezone.utc).replace(tzinfo=None)
 
@@ -437,7 +438,10 @@ async def _install_utc_write_guard(db: aiosqlite.Connection) -> None:
         BEFORE INSERT ON devices
         WHEN NEW.writer_nonce IS NULL OR NEW.writer_nonce = ''
         BEGIN
-            SELECT RAISE(ABORT, 'Bluehood UTC migration guard: use a compatible daemon or restore a pre-migration backup');
+            SELECT RAISE(
+                ABORT,
+                'Bluehood UTC migration guard: use a compatible daemon or restore a pre-migration backup'
+            );
         END
         """,
         """
@@ -447,7 +451,10 @@ async def _install_utc_write_guard(db: aiosqlite.Connection) -> None:
             (NEW.first_seen IS NOT OLD.first_seen OR NEW.last_seen IS NOT OLD.last_seen)
             AND (NEW.writer_nonce IS NULL OR NEW.writer_nonce = OLD.writer_nonce)
         BEGIN
-            SELECT RAISE(ABORT, 'Bluehood UTC migration guard: older writers cannot update timestamps on this volume');
+            SELECT RAISE(
+                ABORT,
+                'Bluehood UTC migration guard: older writers cannot update timestamps on this volume'
+            );
         END
         """,
         """
@@ -455,7 +462,10 @@ async def _install_utc_write_guard(db: aiosqlite.Connection) -> None:
         BEFORE INSERT ON sightings
         WHEN NEW.writer_nonce IS NULL OR NEW.writer_nonce = ''
         BEGIN
-            SELECT RAISE(ABORT, 'Bluehood UTC migration guard: older writers cannot add sightings to this volume');
+            SELECT RAISE(
+                ABORT,
+                'Bluehood UTC migration guard: older writers cannot add sightings to this volume'
+            );
         END
         """,
         """
@@ -464,7 +474,10 @@ async def _install_utc_write_guard(db: aiosqlite.Connection) -> None:
         WHEN NEW.timestamp IS NOT OLD.timestamp
             AND (NEW.writer_nonce IS NULL OR NEW.writer_nonce = OLD.writer_nonce)
         BEGIN
-            SELECT RAISE(ABORT, 'Bluehood UTC migration guard: older writers cannot update sightings on this volume');
+            SELECT RAISE(
+                ABORT,
+                'Bluehood UTC migration guard: older writers cannot update sightings on this volume'
+            );
         END
         """,
     )
