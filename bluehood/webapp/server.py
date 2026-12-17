@@ -482,15 +482,11 @@ class WebServer:
         if not device:
             return web.json_response({"error": "Device not found"}, status=404)
 
-        hourly = await db.get_hourly_distribution(mac, 30)
+        local_hourly = await db.get_hourly_distribution(mac, 30)
         daily = await db.get_daily_distribution(mac, 30)
         sightings = await db.get_sightings(mac, 30)
         daily_timeline = await db.get_daily_sightings(mac, 30)
         device_type = device.device_type or classify_device(device.vendor, device.friendly_name, device.service_uuids, device.device_class)
-
-        # Sightings are bucketed by UTC hour; the text summary and server-rendered
-        # heatmap describe the local day, so shift them to the server's zone.
-        local_hourly = db.hourly_to_local(hourly)
 
         # Calculate pattern summary
         pattern = self._analyze_pattern(local_hourly, daily, len(sightings))
@@ -527,7 +523,7 @@ class WebServer:
             "proximity_zone": proximity_zone,
             "hourly_heatmap": generate_hourly_heatmap(local_hourly),
             "daily_heatmap": generate_daily_heatmap(daily),
-            "hourly_data": {str(k): v for k, v in hourly.items()},
+            "hourly_data": {str(k): v for k, v in local_hourly.items()},
             "daily_data": {str(k): v for k, v in daily.items()},
             "timeline": daily_timeline,
         })
