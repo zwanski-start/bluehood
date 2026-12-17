@@ -536,8 +536,8 @@ async def _migrate_timestamps_to_utc(db: aiosqlite.Connection) -> None:
             # Stop before any UPDATE rather than silently choosing the wrong instant.
             await _validate_legacy_timestamps(db, legacy_zone)
             os.environ["TZ"] = legacy_timezone
-            time.tzset()
             timezone_changed = True
+            time.tzset()
 
             logger.info(
                 "Converting %d naive legacy timestamps from %s to UTC. "
