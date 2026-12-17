@@ -25,27 +25,33 @@ services:
     #   - BLUEHOOD_ESPHOME_PROXIES=livingroom-proxy.local,192.168.1.50  # ESPHome Bluetooth proxies
     #   - BLUEHOOD_ESPHOME_NOISE_PSK=base64key=                  # Proxy API encryption key
     #   - BLUEHOOD_LOCAL_SCAN=0                                  # Proxies only, no local adapter
+    #   - BLUEHOOD_PROXY_SILENCE_TIMEOUT=120                     # Mark proxy coverage degraded after this many silent seconds
     #   - BLUEHOOD_HEARTBEAT_URL=https://hc-ping.com/your-uuid  # Heartbeat check-in URL
     #   - BLUEHOOD_HEARTBEAT_INTERVAL=300                        # Heartbeat interval in seconds
     #   - BLUEHOOD_PRUNE_DAYS=90                                 # Auto-delete sightings older than N days
 
     # Web dashboard available at http://localhost:8080
 
-    # Verify BlueZ only when local Bluetooth scanning is enabled.
-    # Proxy-only deployments do not need the host BlueZ service.
+    # Local mode checks BlueZ; proxy-only mode checks actual advertisement coverage.
+    # /api/health remains a liveness signal; /api/health/coverage is the deployment gate.
     healthcheck:
-      test: >
-        sh -c 'case "$${BLUEHOOD_LOCAL_SCAN:-1}" in
-        0|false|no|off) exit 0 ;;
-        esac
-        dbus-send --system --dest=org.freedesktop.DBus
-        --type=method_call --print-reply /org/freedesktop/DBus
-        org.freedesktop.DBus.ListNames 2>/dev/null | grep -q org.bluez
-        || (echo "ERROR: BlueZ (org.bluez) not found on host. Install it with: sudo apt install bluez && sudo systemctl enable --now bluetooth" && exit 1)'
+      test:
+        - CMD-SHELL
+        - |
+          local_scan="${BLUEHOOD_LOCAL_SCAN:-1}"
+          local_scan="$(printf '%s' "$local_scan" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+          case "$local_scan" in
+            0|false|no|off)
+              python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8080/api/health/coverage", timeout=5).read()'
+              ;;
+            *)
+              dbus-send --system --dest=org.freedesktop.DBus --type=method_call --print-reply /org/freedesktop/DBus org.freedesktop.DBus.ListNames 2>/dev/null | grep -q org.bluez || { echo "ERROR: BlueZ (org.bluez) not found on host"; exit 1; }
+              ;;
+          esac
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 10s
+      start_period: 150s
 
 volumes:
   bluehood-data:
