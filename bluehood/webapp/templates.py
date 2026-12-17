@@ -2196,17 +2196,18 @@ HTML_TEMPLATE = """
 
         function renderHourlyHeatmap(hourlyData) {
             if (!hourlyData || Object.keys(hourlyData).length === 0) return '<div style="color: var(--text-muted); font-size: 0.75rem; text-align: center; padding: 1rem 0;">No data</div>';
-            var offset = -(new Date().getTimezoneOffset() / 60);
-            var shifted = {};
+            // The API already returns per-timestamp local-hour buckets.
+            // Do not apply the browser's current offset a second time.
+            var localHours = {};
             for (var h in hourlyData) {
-                var localHour = ((parseInt(h) + offset) % 24 + 24) % 24;
-                shifted[localHour] = (shifted[localHour] || 0) + hourlyData[h];
+                var localHour = parseInt(h, 10);
+                localHours[localHour] = (localHours[localHour] || 0) + hourlyData[h];
             }
-            var max = Math.max(...Object.values(shifted), 1);
+            var max = Math.max(...Object.values(localHours), 1);
             var cells = '';
             var labels = '';
             for (var i = 0; i < 24; i++) {
-                var count = shifted[i] || 0;
+                var count = localHours[i] || 0;
                 var level = count === 0 ? 0 : Math.ceil((count / max) * 4);
                 var label = i < 10 ? '0' + i : '' + i;
                 cells += '<div class="activity-cell l' + level + '" title="' + label + ':00 — ' + count + ' sightings"></div>';
