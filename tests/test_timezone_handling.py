@@ -57,7 +57,7 @@ class TimestampMigrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(await cursor.fetchone())
 
     async def test_migration_uses_explicit_zone_not_current_host_zone(self):
-        async with await self._database() as db:
+        async with self._database() as db:
             await db.execute(
                 "INSERT INTO devices (first_seen, last_seen) VALUES (?, ?)",
                 ("2026-01-15T12:00:00", "2026-01-15T13:00:00"),
@@ -92,7 +92,7 @@ class TimestampMigrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await cursor.fetchone())[0], "1")
 
     async def test_migration_uses_historical_dst_offset(self):
-        async with await self._database() as db:
+        async with self._database() as db:
             await db.execute(
                 "INSERT INTO devices (first_seen, last_seen) VALUES (?, ?)",
                 ("2026-07-15T12:00:00", "2026-01-15T12:00:00"),
@@ -114,7 +114,7 @@ class TimestampMigrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(datetime.fromisoformat(winter), datetime(2026, 1, 15, 17, 0))
 
     async def test_empty_database_does_not_need_legacy_timezone(self):
-        async with await self._database() as db:
+        async with self._database() as db:
             with patch.dict(os.environ, {}, clear=True):
                 await db_module._migrate_timestamps_to_utc(db)
 
