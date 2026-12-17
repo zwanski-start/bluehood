@@ -3,6 +3,7 @@
 import bisect
 import json
 import logging
+import os
 import re
 import statistics
 import time
@@ -10,6 +11,7 @@ import aiosqlite
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from dataclasses import dataclass
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .config import DB_PATH, HEARTBEAT_URL, HEARTBEAT_INTERVAL, NTFY_SERVER, PRUNE_DAYS, PRUNE_MIN_SIGHTINGS
 
@@ -28,7 +30,7 @@ def utcnow() -> datetime:
 
 def local_midnight_utc() -> datetime:
     """Start of the current local day, as a naive UTC datetime."""
-    midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
+    midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     return midnight.astimezone(timezone.utc).replace(tzinfo=None)
 
 
@@ -328,32 +330,92 @@ _UTC_MIGRATION_KEY = "timestamps_utc"
 
 
 async def _migrate_timestamps_to_utc(db: aiosqlite.Connection) -> None:
-    """One-time conversion of stored timestamps from host-local time to UTC.
+    """Convert legacy host-local timestamps to UTC exactly once.
 
-    Older versions recorded ``datetime.now()`` (local time of the host or of the
-    container's ``TZ``) but served it with a ``Z`` suffix, so any non-UTC
-    install showed times shifted by its UTC offset. SQLite's ``'utc'``
-    modifier converts using the process's local zone rules (DST-aware). On a
-    UTC host this is a no-op.
+    The previous release stored naive local timestamps. The current host TZ is
+    not reliable evidence of the timezone used when those values were written,
+    so existing data requires an explicit BLUEHOOD_LEGACY_TIMEZONE choice.
+    Set it to the old IANA timezone (or UTC if the old values were already UTC).
+    The setting can be removed after the migration marker is written.
     """
-    async with db.execute("SELECT value FROM settings WHERE key = ?", (_UTC_MIGRATION_KEY,)) as cursor:
+    async with db.execute(
+        "SELECT value FROM settings WHERE key = ?", (_UTC_MIGRATION_KEY,)
+    ) as cursor:
         if await cursor.fetchone():
             return
 
-    to_utc = "strftime('%Y-%m-%dT%H:%M:%f', {col}, 'utc')"
-    # Skip the table rewrite when the local zone is UTC all year round.
-    if time.timezone != 0 or time.daylight:
-        logger.info("Converting stored timestamps from local time to UTC (one-time migration)")
-        await db.execute(
-            f"UPDATE devices SET first_seen = {to_utc.format(col='first_seen')} WHERE first_seen IS NOT NULL"
-        )
-        await db.execute(
-            f"UPDATE devices SET last_seen = {to_utc.format(col='last_seen')} WHERE last_seen IS NOT NULL"
-        )
-        await db.execute(f"UPDATE sightings SET timestamp = {to_utc.format(col='timestamp')}")
+    async with db.execute(
+        """
+        SELECT
+            (SELECT COUNT(*) FROM devices
+             WHERE first_seen IS NOT NULL OR last_seen IS NOT NULL)
+            + (SELECT COUNT(*) FROM sightings)
+        """
+    ) as cursor:
+        row = await cursor.fetchone()
+        timestamp_count = int(row[0] or 0)
+
+    if timestamp_count:
+        legacy_timezone = os.environ.get("BLUEHOOD_LEGACY_TIMEZONE", "").strip()
+        if not legacy_timezone:
+            raise RuntimeError(
+                "Bluehood found legacy timestamps but cannot infer the timezone "
+                "that was used to write them. Set BLUEHOOD_LEGACY_TIMEZONE to the "
+                "previous IANA timezone (for example Europe/London), or UTC if the "
+                "stored values were already UTC. No timestamps were changed."
+            )
+
+        try:
+            ZoneInfo(legacy_timezone)
+        except ZoneInfoNotFoundError as exc:
+            raise RuntimeError(
+                f"Invalid BLUEHOOD_LEGACY_TIMEZONE {legacy_timezone!r}; "
+                "use an IANA timezone such as Europe/London or UTC."
+            ) from exc
+
+        if not hasattr(time, "tzset"):
+            raise RuntimeError(
+                "This platform cannot safely apply BLUEHOOD_LEGACY_TIMEZONE "
+                "during migration. Run the migration on a POSIX host."
+            )
+
+        previous_timezone = os.environ.get("TZ")
+        try:
+            # SQLite's 'utc' modifier uses the process-local timezone. Override
+            # it temporarily with the explicitly confirmed legacy timezone.
+            os.environ["TZ"] = legacy_timezone
+            time.tzset()
+
+            to_utc = "strftime('%Y-%m-%dT%H:%M:%f', {col}, 'utc')"
+            logger.info(
+                "Converting %d legacy timestamps from %s to UTC",
+                timestamp_count,
+                legacy_timezone,
+            )
+            await db.execute(
+                f"UPDATE devices SET first_seen = "
+                f"{to_utc.format(col='first_seen')} WHERE first_seen IS NOT NULL"
+            )
+            await db.execute(
+                f"UPDATE devices SET last_seen = "
+                f"{to_utc.format(col='last_seen')} WHERE last_seen IS NOT NULL"
+            )
+            await db.execute(
+                f"UPDATE sightings SET timestamp = "
+                f"{to_utc.format(col='timestamp')}"
+            )
+        finally:
+            if previous_timezone is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = previous_timezone
+            time.tzset()
+    else:
+        logger.info("No legacy timestamps found; marking UTC migration complete")
 
     await db.execute(
-        "INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')", (_UTC_MIGRATION_KEY,)
+        "INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')",
+        (_UTC_MIGRATION_KEY,),
     )
     await db.commit()
 
