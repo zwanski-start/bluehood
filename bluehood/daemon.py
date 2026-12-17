@@ -38,6 +38,7 @@ class BluehoodDaemon:
 
     def __init__(self, adapter: Optional[str] = None, classic_adapter: Optional[str] = None, web_port: Optional[int] = None, metrics_port: Optional[int] = None, proxies: Optional[list[ProxyConfig]] = None, local_scan: bool = True):
         self.scanner = BluetoothScanner(adapter=adapter, classic_adapter=classic_adapter, proxies=proxies, local_scan=local_scan)
+        self.scanner.vendor_update_callback = db.update_device_vendor
         self.running = False
         self.clients: list[asyncio.StreamWriter] = []
         self._server: asyncio.Server | None = None
