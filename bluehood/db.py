@@ -349,7 +349,7 @@ async def _migrate_timestamps_to_utc(db: aiosqlite.Connection) -> None:
         SELECT
             (SELECT COUNT(*) FROM devices
              WHERE first_seen IS NOT NULL OR last_seen IS NOT NULL)
-            + (SELECT COUNT(*) FROM sightings)
+            + (SELECT COUNT(*) FROM sightings WHERE timestamp IS NOT NULL)
         """
     ) as cursor:
         row = await cursor.fetchone()
