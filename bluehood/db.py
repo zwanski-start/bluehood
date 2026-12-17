@@ -656,7 +656,7 @@ async def get_sightings_for_export(
                 async for row in cursor:
                     rows_out.append({
                         "mac": row["mac"],
-                        "timestamp": row["timestamp"],
+                        "timestamp": (row["timestamp"] + "Z") if row["timestamp"] else None,
                         "rssi": row["rssi"],
                     })
 
@@ -1393,7 +1393,7 @@ async def get_rssi_history(mac: str, days: int = 7) -> list[dict]:
         ) as cursor:
             rows = await cursor.fetchall()
             return [
-                {"timestamp": row[0], "rssi": row[1]}
+                {"timestamp": (row[0] + "Z") if row[0] else None, "rssi": row[1]}
                 for row in rows
             ]
 
