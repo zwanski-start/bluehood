@@ -946,11 +946,11 @@ async def get_sightings(mac: str, days: int = 30) -> list[Sighting]:
 
 
 async def get_hourly_distribution(mac: str, days: int = 30) -> dict[int, int]:
-    """Get hourly distribution of sightings for pattern analysis."""
+    """Get a local-hour distribution, converting each UTC timestamp before grouping."""
     async with _connect() as db:
         async with db.execute(
             """
-            SELECT strftime('%H', timestamp) as hour, COUNT(*) as count
+            SELECT strftime('%H', timestamp, 'localtime') as hour, COUNT(*) as count
             FROM sightings
             WHERE mac = ? AND timestamp > datetime('now', ?)
             GROUP BY hour
@@ -962,22 +962,12 @@ async def get_hourly_distribution(mac: str, days: int = 30) -> dict[int, int]:
             return {int(row[0]): row[1] for row in rows}
 
 
-def hourly_to_local(hourly: dict[int, int]) -> dict[int, int]:
-    """Shift a UTC hour-of-day distribution into the local zone."""
-    offset_hours = round(datetime.now().astimezone().utcoffset().total_seconds() / 3600)
-    local: dict[int, int] = {}
-    for hour, count in hourly.items():
-        local_hour = (hour + offset_hours) % 24
-        local[local_hour] = local.get(local_hour, 0) + count
-    return local
-
-
 async def get_daily_distribution(mac: str, days: int = 30) -> dict[int, int]:
-    """Get daily distribution of sightings (0=Monday, 6=Sunday)."""
+    """Get local weekday distribution of sightings (0=Monday, 6=Sunday)."""
     async with _connect() as db:
         async with db.execute(
             """
-            SELECT strftime('%w', timestamp) as day, COUNT(*) as count
+            SELECT strftime('%w', timestamp, 'localtime') as day, COUNT(*) as count
             FROM sightings
             WHERE mac = ? AND timestamp > datetime('now', ?)
             GROUP BY day
@@ -991,11 +981,11 @@ async def get_daily_distribution(mac: str, days: int = 30) -> dict[int, int]:
 
 
 async def get_daily_sightings(mac: str, days: int = 30) -> list[dict]:
-    """Get daily sighting counts for timeline visualization."""
+    """Get local-calendar-day sighting counts for timeline visualization."""
     async with _connect() as db:
         async with db.execute(
             """
-            SELECT date(timestamp) as date, COUNT(*) as count, AVG(rssi) as avg_rssi
+            SELECT date(timestamp, 'localtime') as date, COUNT(*) as count, AVG(rssi) as avg_rssi
             FROM sightings
             WHERE mac = ? AND timestamp > datetime('now', ?)
             GROUP BY date(timestamp)
