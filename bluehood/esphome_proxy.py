@@ -13,6 +13,8 @@ Requires the optional ``aioesphomeapi`` dependency: ``pip install bluehood[espho
 
 import asyncio
 import logging
+import os
+import time
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -26,7 +28,10 @@ _RECONNECT_MAX = 60
 
 # Warn if a connected proxy has forwarded nothing for this long (seconds) —
 # usually another client (e.g. Home Assistant) holds its advertisement stream
-_SILENT_WARNING_AFTER = 120
+try:
+    _SILENT_WARNING_AFTER = max(30, int(os.environ.get("BLUEHOOD_PROXY_SILENCE_TIMEOUT", "120")))
+except ValueError:
+    _SILENT_WARNING_AFTER = 120
 
 # Bluetooth SIG base UUID, used to expand 16/32-bit UUIDs to the 128-bit
 # string form bleak reports (and the classifier matches against)
@@ -198,6 +203,8 @@ class ESPHomeProxyManager:
         self._buffer: dict[str, ProxyAdvertisement] = {}
         self._tasks: list[asyncio.Task] = []
         self._connected: set[str] = set()
+        self._connected_since: dict[str, float] = {}
+        self._last_advertisement_at: dict[str, float] = {}
         self._adv_counts: dict[str, int] = {}
         self._running = False
 
@@ -208,6 +215,54 @@ class ESPHomeProxyManager:
     @property
     def connected_count(self) -> int:
         return len(self._connected)
+
+    def coverage_status(self) -> dict:
+        """Report proxy scan coverage separately from daemon process liveness."""
+        if not self.enabled:
+            return {"status": "disabled", "configured": 0, "connected": 0, "advertising": 0}
+        if not self._running or not self._connected:
+            return {
+                "status": "unavailable",
+                "configured": len(self.proxies),
+                "connected": len(self._connected),
+                "advertising": 0,
+                "silence_after_seconds": _SILENT_WARNING_AFTER,
+            }
+
+        now = time.monotonic()
+        states: list[str] = []
+        ages: list[float] = []
+        for proxy in self.proxies:
+            label = proxy.label
+            if label not in self._connected:
+                states.append("disconnected")
+                continue
+            last_seen = self._last_advertisement_at.get(label)
+            if last_seen is None:
+                age = now - self._connected_since.get(label, now)
+                states.append("pending" if age <= _SILENT_WARNING_AFTER else "silent")
+                continue
+            age = max(0.0, now - last_seen)
+            ages.append(age)
+            states.append("fresh" if age <= _SILENT_WARNING_AFTER else "silent")
+
+        if states and all(state == "fresh" for state in states):
+            status = "available"
+        elif states and all(state in ("fresh", "pending") for state in states) and "pending" in states:
+            status = "pending"
+        elif all(state == "disconnected" for state in states):
+            status = "unavailable"
+        else:
+            status = "degraded"
+
+        return {
+            "status": status,
+            "configured": len(self.proxies),
+            "connected": len(self._connected),
+            "advertising": sum(state == "fresh" for state in states),
+            "last_advertisement_age_seconds": round(max(ages), 1) if ages else None,
+            "silence_after_seconds": _SILENT_WARNING_AFTER,
+        }
 
     def start(self) -> bool:
         """Start a connection task per proxy. Returns False if unavailable."""
@@ -237,6 +292,7 @@ class ESPHomeProxyManager:
         await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
         self._connected.clear()
+        self._connected_since.clear()
 
     def drain(self) -> list[ProxyAdvertisement]:
         """Return devices heard since the last drain and reset the buffer."""
@@ -264,6 +320,7 @@ class ESPHomeProxyManager:
                 entry.service_uuids.append(uuid)
         entry.proxies.add(proxy_label)
         self._adv_counts[proxy_label] = self._adv_counts.get(proxy_label, 0) + 1
+        self._last_advertisement_at[proxy_label] = time.monotonic()
 
     async def _run_proxy(self, proxy: ProxyConfig) -> None:
         """Connect to one proxy, subscribe to advertisements, reconnect on loss."""
@@ -299,6 +356,7 @@ class ESPHomeProxyManager:
                     )
                 client.subscribe_bluetooth_le_raw_advertisements(on_advertisements)
                 self._connected.add(label)
+                self._connected_since[label] = time.monotonic()
                 backoff = _RECONNECT_MIN
                 logger.info(f"Connected to ESPHome Bluetooth proxy {info.name or label} ({label})")
 
@@ -311,6 +369,7 @@ class ESPHomeProxyManager:
                 logger.warning(f"ESPHome proxy {label} connection failed: {e}")
             finally:
                 self._connected.discard(label)
+                self._connected_since.pop(label, None)
 
             await self._disconnect(client)
             if not self._running:
