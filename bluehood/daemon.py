@@ -78,7 +78,11 @@ class BluehoodDaemon:
 
         # Start web server if port specified
         if self._web_port:
-            self._web_server = WebServer(port=self._web_port, notifications=self._notifications)
+            self._web_server = WebServer(
+                port=self._web_port,
+                notifications=self._notifications,
+                scan_health_provider=self.scanner.scan_health,
+            )
             await self._web_server.start()
             logger.info(f"Web dashboard available at http://0.0.0.0:{self._web_port}")
 
@@ -130,6 +134,7 @@ class BluehoodDaemon:
 
         # Disconnect from ESPHome proxies
         await self.scanner.proxies.stop()
+        await self.scanner.close()
 
         # Stop notifications
         await self._notifications.stop()
