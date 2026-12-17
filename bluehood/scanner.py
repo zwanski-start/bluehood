@@ -145,6 +145,8 @@ def list_adapters() -> list[BluetoothAdapter]:
 
 VENDOR_DB_MAX_AGE_DAYS = 7
 VENDOR_DB_UPDATE_TIMEOUT = 30
+VENDOR_NOT_FOUND_TTL_SECONDS = 24 * 60 * 60
+VENDOR_NOT_FOUND_CACHE_MAX = 4096
 
 _PROCESS_START = time.monotonic()
 _MIN_UPTIME_FOR_EXIT = 180  # 3 min — prevents crash loops after failed recovery
@@ -174,6 +176,8 @@ class BluetoothScanner:
         )
         self._mac_lookup: Optional[AsyncMacLookup] = None
         self._vendor_cache: dict[str, Optional[str]] = {}
+        # Confirmed unknown OUIs are cached briefly to avoid repeated API 404s.
+        self._vendor_not_found_cache: dict[str, float] = {}
         self._vendors_updated = False
         self._vendor_update_task: Optional[asyncio.Task] = None
         self._ble_stuck = False
@@ -242,6 +246,30 @@ class BluetoothScanner:
         except (ValueError, IndexError):
             return False
 
+    def _unknown_oui_cached(self, oui: str) -> bool:
+        """Return whether an OUI has a live, confirmed-not-found cache entry."""
+        expires_at = self._vendor_not_found_cache.get(oui)
+        if expires_at is None:
+            return False
+        if expires_at <= time.monotonic():
+            self._vendor_not_found_cache.pop(oui, None)
+            return False
+        return True
+
+    def _cache_unknown_oui(self, oui: str) -> None:
+        """Cache a confirmed API 404 with a bounded TTL (never transient errors)."""
+        now = time.monotonic()
+        expired = [key for key, expires_at in self._vendor_not_found_cache.items() if expires_at <= now]
+        for key in expired:
+            self._vendor_not_found_cache.pop(key, None)
+
+        if oui not in self._vendor_not_found_cache and len(self._vendor_not_found_cache) >= VENDOR_NOT_FOUND_CACHE_MAX:
+            # Dicts preserve insertion order; evict the oldest entry to bound memory.
+            oldest = next(iter(self._vendor_not_found_cache))
+            self._vendor_not_found_cache.pop(oldest, None)
+
+        self._vendor_not_found_cache[oui] = now + VENDOR_NOT_FOUND_TTL_SECONDS
+
     async def _get_vendor(self, mac: str) -> Optional[str]:
         """Look up vendor from MAC address OUI."""
         # macOS UUIDs have no OUI - skip vendor lookup
@@ -269,8 +297,12 @@ class BluetoothScanner:
             except Exception:
                 pass  # Fall through to online API
 
-        # Fallback to online API if local lookup failed
+        # Avoid repeating confirmed online 404s for every device sharing an OUI.
+        # Local database lookup still runs first so a newly updated DB can resolve it.
         if vendor is None:
+            oui = mac[:8].upper()
+            if self._unknown_oui_cached(oui):
+                return None
             vendor = await self._get_vendor_online(mac)
 
         if vendor:
@@ -303,7 +335,8 @@ class BluetoothScanner:
                         vendor = await response.text()
                         return vendor.strip() if vendor else None
                     elif response.status == 404:
-                        return None  # OUI not found in database
+                        self._cache_unknown_oui(oui)
+                        return None  # Confirmed unknown OUI; transient failures are not cached.
                     elif response.status == 429:
                         logger.debug("Vendor API rate limited")
                         return None
