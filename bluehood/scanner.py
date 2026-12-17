@@ -183,6 +183,7 @@ class BluetoothScanner:
         self._vendor_lookup_semaphore = asyncio.Semaphore(8)
         self._vendor_api_lock = asyncio.Lock()
         self._last_api_call = 0.0
+        self.vendor_update_callback = None
         self._vendors_updated = False
         self._vendor_update_task: Optional[asyncio.Task] = None
         self._ble_stuck = False
@@ -326,6 +327,11 @@ class BluetoothScanner:
                 if vendor:
                     self._vendor_cache[mac] = vendor
                     self._vendor_oui_cache[oui] = vendor
+                    if self.vendor_update_callback:
+                        try:
+                            await self.vendor_update_callback(mac, vendor)
+                        except Exception as exc:
+                            logger.debug("Could not persist vendor enrichment for %s: %s", mac, exc)
 
         task = asyncio.create_task(enrich())
         self._vendor_lookup_tasks[mac] = task
