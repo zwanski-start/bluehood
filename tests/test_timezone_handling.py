@@ -167,6 +167,29 @@ class LocalCalendarTests(unittest.IsolatedAsyncioTestCase):
                 os.environ["TZ"] = old_tz
             time.tzset()
 
+    async def test_export_and_rssi_timestamps_are_explicitly_utc(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = os.path.join(directory, "bluehood.db")
+            with patch.object(db_module, "DB_PATH", db_path):
+                async with aiosqlite.connect(db_path) as db:
+                    await db.execute(
+                        "CREATE TABLE sightings (mac TEXT, timestamp TEXT, rssi INTEGER)"
+                    )
+                    timestamp = datetime.now(timezone.utc).replace(
+                        tzinfo=None, microsecond=0
+                    ).isoformat()
+                    await db.execute(
+                        "INSERT INTO sightings (mac, timestamp, rssi) VALUES (?, ?, ?)",
+                        ("AA:BB:CC:DD:EE:FF", timestamp, -55),
+                    )
+                    await db.commit()
+
+                exported = await db_module.get_sightings_for_export(["AA:BB:CC:DD:EE:FF"])
+                history = await db_module.get_rssi_history("AA:BB:CC:DD:EE:FF")
+
+                self.assertTrue(exported[0]["timestamp"].endswith("Z"))
+                self.assertTrue(history[0]["timestamp"].endswith("Z"))
+
     def test_local_midnight_uses_midnight_offset_on_dst_transition(self):
         if not hasattr(time, "tzset"):
             self.skipTest("requires POSIX time.tzset")
