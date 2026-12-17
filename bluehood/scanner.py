@@ -259,11 +259,17 @@ class BluetoothScanner:
     def _cache_unknown_oui(self, oui: str) -> None:
         """Cache a confirmed API 404 with a bounded TTL (never transient errors)."""
         now = time.monotonic()
-        expired = [key for key, expires_at in self._vendor_not_found_cache.items() if expires_at <= now]
+        expired = [
+            key for key, expires_at in self._vendor_not_found_cache.items()
+            if expires_at <= now
+        ]
         for key in expired:
             self._vendor_not_found_cache.pop(key, None)
 
-        if oui not in self._vendor_not_found_cache and len(self._vendor_not_found_cache) >= VENDOR_NOT_FOUND_CACHE_MAX:
+        if (
+            oui not in self._vendor_not_found_cache
+            and len(self._vendor_not_found_cache) >= VENDOR_NOT_FOUND_CACHE_MAX
+        ):
             # Dicts preserve insertion order; evict the oldest entry to bound memory.
             oldest = next(iter(self._vendor_not_found_cache))
             self._vendor_not_found_cache.pop(oldest, None)
@@ -284,6 +290,7 @@ class BluetoothScanner:
         if mac in self._vendor_cache and self._vendor_cache[mac] is not None:
             return self._vendor_cache[mac]
 
+        oui = mac[:8].upper()
         vendor = None
 
         # Try local database first
@@ -300,13 +307,13 @@ class BluetoothScanner:
         # Avoid repeating confirmed online 404s for every device sharing an OUI.
         # Local database lookup still runs first so a newly updated DB can resolve it.
         if vendor is None:
-            oui = mac[:8].upper()
             if self._unknown_oui_cached(oui):
                 return None
             vendor = await self._get_vendor_online(mac)
 
         if vendor:
             self._vendor_cache[mac] = vendor
+            self._vendor_not_found_cache.pop(oui, None)
 
         return vendor
 
