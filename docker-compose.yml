@@ -18,6 +18,7 @@ services:
     #   - PUID=1000            # Match your host user: id -u
     #   - PGID=1000            # Match your host group: id -g
     #   - TZ=Europe/London     # Set container timezone
+    #   - BLUEHOOD_LEGACY_TIMEZONE=Europe/London  # One-time migration only; previous release's timezone
     #   - BLUEHOOD_PORT=8080     # Web dashboard port (host networking, so no port mapping needed)
     #   - BLUEHOOD_NTFY_SERVER=https://ntfy.sh                    # Self-hosted ntfy: http://192.168.1.10:8090
     #   - BLUEHOOD_ADAPTER=hci0
