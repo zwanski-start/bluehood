@@ -1,9 +1,12 @@
 """Regression tests for UTC migration and local-time presentation."""
 
+import asyncio
 import os
+import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -13,19 +16,25 @@ import bluehood.db as db_module
 
 
 class TimestampMigrationTests(unittest.IsolatedAsyncioTestCase):
+    @asynccontextmanager
     async def _database(self):
         db = await aiosqlite.connect(":memory:")
-        await db.executescript(
-            """
-            CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
-            CREATE TABLE devices (first_seen TEXT, last_seen TEXT);
-            CREATE TABLE sightings (timestamp TEXT, mac TEXT, rssi INTEGER);
-            """
-        )
-        return db
+        try:
+            await db.executescript(
+                """
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+                CREATE TABLE devices (first_seen TEXT, last_seen TEXT, writer_nonce TEXT);
+                CREATE TABLE sightings (
+                    timestamp TEXT, mac TEXT, rssi INTEGER, writer_nonce TEXT
+                );
+                """
+            )
+            yield db
+        finally:
+            await db.close()
 
     async def test_existing_data_requires_explicit_legacy_timezone(self):
-        async with await self._database() as db:
+        async with self._database() as db:
             await db.execute(
                 "INSERT INTO devices (first_seen, last_seen) VALUES (?, ?)",
                 ("2026-01-15T12:00:00", "2026-01-15T13:00:00"),
@@ -113,6 +122,116 @@ class TimestampMigrationTests(unittest.IsolatedAsyncioTestCase):
                 "SELECT value FROM settings WHERE key = 'timestamps_utc'"
             ) as cursor:
                 self.assertEqual((await cursor.fetchone())[0], "1")
+
+
+    async def test_dst_fold_ambiguity_aborts_before_any_conversion(self):
+        async with self._database() as db:
+            await db.execute(
+                "INSERT INTO devices (first_seen, last_seen) VALUES (?, ?)",
+                ("2026-11-01T01:30:00", "2026-11-01T01:45:00"),
+            )
+            await db.commit()
+
+            with patch.dict(os.environ, {"BLUEHOOD_LEGACY_TIMEZONE": "America/New_York"}):
+                with self.assertRaisesRegex(RuntimeError, "Ambiguous DST-fold"):
+                    await db_module._migrate_timestamps_to_utc(db)
+
+            async with db.execute("SELECT first_seen FROM devices") as cursor:
+                self.assertEqual((await cursor.fetchone())[0], "2026-11-01T01:30:00")
+            async with db.execute(
+                "SELECT value FROM settings WHERE key = 'timestamps_utc'"
+            ) as cursor:
+                self.assertIsNone(await cursor.fetchone())
+
+    async def test_dst_gap_aborts_before_any_conversion(self):
+        async with self._database() as db:
+            await db.execute(
+                "INSERT INTO sightings (timestamp, mac, rssi) VALUES (?, ?, ?)",
+                ("2026-03-08T02:30:00", "AA:BB:CC:DD:EE:FF", -50),
+            )
+            await db.commit()
+
+            with patch.dict(os.environ, {"BLUEHOOD_LEGACY_TIMEZONE": "America/New_York"}):
+                with self.assertRaisesRegex(RuntimeError, "Nonexistent local timestamp"):
+                    await db_module._migrate_timestamps_to_utc(db)
+
+            async with db.execute("SELECT timestamp FROM sightings") as cursor:
+                self.assertEqual((await cursor.fetchone())[0], "2026-03-08T02:30:00")
+
+    async def test_older_writer_cannot_write_after_utc_migration(self):
+        async with self._database() as db:
+            with patch.dict(os.environ, {}, clear=True):
+                await db_module._migrate_timestamps_to_utc(db)
+
+            with self.assertRaises(sqlite3.IntegrityError):
+                await db.execute(
+                    "INSERT INTO sightings (timestamp, mac, rssi) VALUES (?, ?, ?)",
+                    ("2026-01-15T12:00:00", "AA:BB:CC:DD:EE:FF", -50),
+                )
+
+            await db.execute(
+                "INSERT INTO devices (first_seen, last_seen, writer_nonce) VALUES (?, ?, ?)",
+                ("2026-01-15T12:00:00", "2026-01-15T12:00:00", "writer-1"),
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                await db.execute(
+                    "UPDATE devices SET last_seen = ? WHERE rowid = 1",
+                    ("2026-01-15T13:00:00",),
+                )
+
+            await db.execute(
+                "UPDATE devices SET last_seen = ?, writer_nonce = ? WHERE rowid = 1",
+                ("2026-01-15T13:00:00", "writer-2"),
+            )
+            await db.execute(
+                "INSERT INTO sightings (timestamp, mac, rssi, writer_nonce) VALUES (?, ?, ?, ?)",
+                ("2026-01-15T13:00:00", "AA:BB:CC:DD:EE:FF", -45, "writer-2"),
+            )
+            await db.commit()
+
+    async def test_concurrent_migration_runs_convert_only_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "migration.db")
+            async with aiosqlite.connect(path) as setup:
+                await setup.executescript(
+                    """
+                    CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+                    CREATE TABLE devices (first_seen TEXT, last_seen TEXT, writer_nonce TEXT);
+                    CREATE TABLE sightings (
+                        timestamp TEXT, mac TEXT, rssi INTEGER, writer_nonce TEXT
+                    );
+                    INSERT INTO devices (first_seen, last_seen)
+                    VALUES ('2026-01-15T12:00:00', '2026-01-15T13:00:00');
+                    """
+                )
+                await setup.commit()
+
+            async with aiosqlite.connect(path, timeout=10) as first:
+                async with aiosqlite.connect(path, timeout=10) as second:
+                    with patch.dict(os.environ, {"BLUEHOOD_LEGACY_TIMEZONE": "Asia/Karachi"}):
+                        await asyncio.gather(
+                            db_module._migrate_timestamps_to_utc(first),
+                            db_module._migrate_timestamps_to_utc(second),
+                        )
+                    async with first.execute("SELECT first_seen FROM devices") as cursor:
+                        converted = (await cursor.fetchone())[0]
+                    self.assertEqual(
+                        datetime.fromisoformat(converted), datetime(2026, 1, 15, 7, 0)
+                    )
+
+
+class UtcSearchBoundTests(unittest.TestCase):
+    def test_search_bounds_require_explicit_timezone(self):
+        self.assertEqual(
+            db_module.parse_utc_bound("2026-01-15T12:00:00Z"),
+            datetime(2026, 1, 15, 12, 0),
+        )
+        self.assertEqual(
+            db_module.parse_utc_bound("2026-01-15T12:00:00+05:00"),
+            datetime(2026, 1, 15, 7, 0),
+        )
+        with self.assertRaisesRegex(ValueError, "include Z or an explicit UTC offset"):
+            db_module.parse_utc_bound("2026-01-15T12:00:00")
 
 
 class LocalCalendarTests(unittest.IsolatedAsyncioTestCase):
