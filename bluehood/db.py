@@ -369,6 +369,11 @@ def _timestamp_is_explicitly_aware(value: str) -> bool:
             and text[-5:-3].isdigit()
             and text[-2:].isdigit()
         )
+        or (
+            len(text) >= 5
+            and text[-5] in ("+", "-")
+            and text[-4:].isdigit()
+        )
     )
 
 
@@ -495,11 +500,14 @@ async def _migrate_timestamps_to_utc(db: aiosqlite.Connection) -> None:
             "(substr({column}, -6, 1) IN ('+', '-') "
             "AND substr({column}, -3, 1) = ':' "
             "AND substr({column}, -5, 2) GLOB '[0-9][0-9]' "
-            "AND substr({column}, -2, 2) GLOB '[0-9][0-9]')))"
+            "AND substr({column}, -2, 2) GLOB '[0-9][0-9]') OR "
+            "(substr({column}, -5, 1) IN ('+', '-') "
+            "AND substr({column}, -4, 4) GLOB '[0-9][0-9][0-9][0-9]')))"
         )
         count_sql = (
             f"SELECT (SELECT COUNT(*) FROM devices WHERE "
-            f"{naive_condition.format(column='first_seen')} OR "
+            f"{naive_condition.format(column='first_seen')}) "
+            f"+ (SELECT COUNT(*) FROM devices WHERE "
             f"{naive_condition.format(column='last_seen')}) "
             f"+ (SELECT COUNT(*) FROM sightings WHERE "
             f"{naive_condition.format(column='timestamp')})"
