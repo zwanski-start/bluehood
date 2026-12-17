@@ -711,7 +711,8 @@ class BluetoothScanner:
     async def _drain_proxies(self) -> list[ScannedDevice]:
         """Collect devices heard by ESPHome proxies since the last scan."""
         devices: list[ScannedDevice] = []
-        for adv in self.proxies.drain():
+        advertisements = self.proxies.drain()
+        for adv in advertisements:
             devices.append(ScannedDevice(
                 mac=adv.mac,
                 name=adv.name,
@@ -720,7 +721,6 @@ class BluetoothScanner:
                 service_uuids=adv.service_uuids,
                 bt_type="ble",
             ))
-        for adv in self.proxies.drain():
             self._schedule_vendor_lookup(adv.mac)
         return devices
 
