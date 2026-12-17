@@ -31,11 +31,14 @@ services:
 
     # Web dashboard available at http://localhost:8080
 
-    # Pre-flight check: verify BlueZ is available on the host before starting.
-    # If this fails, install BlueZ: sudo apt install bluez && sudo systemctl enable --now bluetooth
+    # Verify BlueZ only when local Bluetooth scanning is enabled.
+    # Proxy-only deployments do not need the host BlueZ service.
     healthcheck:
       test: >
-        sh -c 'dbus-send --system --dest=org.freedesktop.DBus
+        sh -c 'case "${BLUEHOOD_LOCAL_SCAN:-1}" in
+        0|false|no|off) exit 0 ;;
+        esac
+        dbus-send --system --dest=org.freedesktop.DBus
         --type=method_call --print-reply /org/freedesktop/DBus
         org.freedesktop.DBus.ListNames 2>/dev/null | grep -q org.bluez
         || (echo "ERROR: BlueZ (org.bluez) not found on host. Install it with: sudo apt install bluez && sudo systemctl enable --now bluetooth" && exit 1)'
