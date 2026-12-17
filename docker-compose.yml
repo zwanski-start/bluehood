@@ -35,7 +35,7 @@ services:
     # Proxy-only deployments do not need the host BlueZ service.
     healthcheck:
       test: >
-        sh -c 'case "${BLUEHOOD_LOCAL_SCAN:-1}" in
+        sh -c 'case "$${BLUEHOOD_LOCAL_SCAN:-1}" in
         0|false|no|off) exit 0 ;;
         esac
         dbus-send --system --dest=org.freedesktop.DBus
