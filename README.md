@@ -155,7 +155,7 @@ The web dashboard will be available at **http://localhost:8080**
 | `PUID` | `1000` | UID for the container user — set to match your host user (`id -u`) when using bind mounts |
 | `PGID` | `1000` | GID for the container user — set to match your host group (`id -g`) when using bind mounts |
 | `TZ` | UTC | Container timezone (e.g., `Europe/London`) |
-| `BLUEHOOD_LEGACY_TIMEZONE` | unset | One-time upgrade setting: timezone used by the pre-UTC release when it wrote existing timestamps. Required only when upgrading a database that already contains legacy timestamps; use an IANA name (e.g. `Europe/London`) or `UTC` if values were already UTC. Remove after the migration completes. |
+| `BLUEHOOD_LEGACY_TIMEZONE` | unset | One-time upgrade setting: the single IANA timezone used for all naive timestamps written by the pre-UTC release. Required only for a database with legacy timestamps. Mixed-zone history cannot be detected; confirm the history before migration. DST-ambiguous or nonexistent local times stop the migration for manual resolution. Remove after completion. |
 | `BLUEHOOD_ADAPTER` | auto | Bluetooth adapter for BLE scanning (e.g., `hci0`) |
 | `BLUEHOOD_CLASSIC_ADAPTER` | same as `BLUEHOOD_ADAPTER` | Separate adapter for classic Bluetooth scanning (e.g., `hci1`). When set to a different adapter, BLE and classic scans run concurrently. |
 | `BLUEHOOD_DATA_DIR` | `/data` | Database storage directory |
@@ -176,7 +176,11 @@ The release that switched timestamp storage to UTC cannot safely infer which tim
 3. Start Bluehood once and confirm the log reports that the legacy timestamps were converted.
 4. Remove `BLUEHOOD_LEGACY_TIMEZONE` after the `timestamps_utc` migration marker has been written.
 
-If the old deployment changed timezones while writing to the same database, the stored naive timestamps may contain mixed zones and cannot be converted reliably from one setting. Keep the backup and resolve that history before allowing the migration to run. Bluehood deliberately stops rather than silently shifting those records.
+**Important limitations:** Bluehood cannot detect whether naive timestamps were written under multiple timezones. The migration applies the one timezone you provide to every naive value; if the old deployment changed timezones while writing to the same database, a single setting can produce incorrect history. Confirm that one timezone applies before starting. The migration detects DST spring-forward gaps and fall-back folds; it aborts before changing rows if it finds a nonexistent or ambiguous local timestamp, so those records can be resolved manually.
+
+**Rollback:** After the UTC migration marker is written, the database installs write guards. Older Bluehood releases do not provide the required writer marker and will be blocked from inserting sightings or changing timestamp columns on the migrated volume. Do not point an older image at the migrated database. To roll back, stop Bluehood and restore the pre-migration backup to a separate volume, then run the older release against that restored volume. Keep the migrated volume intact until the upgrade is accepted.
+
+**Search API compatibility:** Date-range `start` and `end` bounds must be timezone-aware ISO 8601 values, such as `2026-12-17T00:00:00Z` or `2026-12-17T00:00:00+01:00`. Naive bounds from an older dashboard tab or socket client are rejected with an explicit error; refresh or update the client rather than relying on the server's local timezone.
 
 ### Bluetooth Adapter Requirements
 
