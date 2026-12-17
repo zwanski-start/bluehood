@@ -761,11 +761,11 @@ class WebServer:
 
         try:
             if start_str:
-                start_dt = db.to_utc_naive(datetime.fromisoformat(start_str.replace("T", " ")))
+                start_dt = db.parse_utc_bound(start_str)
             if end_str:
-                end_dt = db.to_utc_naive(datetime.fromisoformat(end_str.replace("T", " ")))
-        except ValueError:
-            return web.json_response({"error": "Invalid datetime format"}, status=400)
+                end_dt = db.parse_utc_bound(end_str)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
 
         # Search for devices with sightings in the range
         results = await db.search_devices(None, start_dt, end_dt)
